@@ -10,9 +10,11 @@ public final class LoomCoreTextLayout: LoomTextLayout {
     public let truncated: Bool
 
     public let selectionText: NSAttributedString?
+    public let paragraph: TextSystem.AttributedParagraphShape?
 
-    init(host: LoomHostTextLayout, truncated: Bool, selectionText: NSAttributedString?) {
+    init(host: LoomHostTextLayout, truncated: Bool, selectionText: NSAttributedString?, paragraph: TextSystem.AttributedParagraphShape? = nil) {
         self.selectionText = selectionText
+        self.paragraph = paragraph
         self.host = host
         self.truncated = truncated
         lineGeometry = zip(host.lines, host.origins).map { line, origin in
@@ -66,6 +68,7 @@ public final class LoomCoreTextBackend: LoomTextBackend {
         let size: CGSize
         let lineHeight: CGFloat
         let truncated: Bool
+        var paragraph: TextSystem.AttributedParagraphShape? = nil
     }
 
     public struct NativeFaces: Hashable {
@@ -240,17 +243,26 @@ public final class LoomCoreTextBackend: LoomTextBackend {
               let shaped = Self.shape(attributed.text, maxWidth: request.maxWidth, alignment: request.alignment,
                                       lineLimit: request.lineLimit == 0 ? nil : request.lineLimit,
                                       truncation: Self.truncation(request.truncation), mode: request.lineMode, alignsToSystemBaseline: request.alignsToSystemBaseline,
-                                      wrapsBeforeTruncating: request.wrapsBeforeTruncating) else { return nil }
+                                      wrapsBeforeTruncating: request.wrapsBeforeTruncating,
+                                      embedded: key.nativeFaces == nil ? [] : attributed.emojis.map(\.range), pixelScale: request.pixelScale) else { return nil }
         let length = attributed.text.length
         let placed = attributed.emojis.filter { $0.range.location >= 0 && $0.range.length > 0 && NSMaxRange($0.range) <= length }
-        let rects = placed.isEmpty ? [] : TextBox.embeddedRects(placed.map(\.range), lines: shaped.lines, origins: shaped.origins)
-        let emojis = zip(placed, rects).compactMap { emoji, rect in rect.map { (range: emoji.range, id: emoji.id, rect: $0) } }
+        let emojis: [(range: NSRange, id: String, rect: CGRect)]
+        if let paragraph = shaped.paragraph, key.nativeFaces != nil {
+            emojis = paragraph.embeddedItems.compactMap { item in
+                attributed.emojis.indices.contains(item.index) ? (range: item.range, id: attributed.emojis[item.index].id, rect: item.rect) : nil
+            }
+        } else {
+            let rects = placed.isEmpty ? [] : TextBox.embeddedRects(placed.map(\.range), lines: shaped.lines, origins: shaped.origins)
+            emojis = zip(placed, rects).compactMap { emoji, rect in rect.map { (range: emoji.range, id: emoji.id, rect: $0) } }
+        }
         guard var host = LoomHostTextLayout(lines: shaped.lines, origins: shaped.origins, size: shaped.size, lineHeight: shaped.lineHeight,
                                             string: attributed.text, paletteIdentity: theme.identity, supported: true,
                                             emojis: emojis, trusted: true) else { return nil }
         if !attributed.links.isEmpty { host = host.withLinks(attributed.links, paletteIdentity: theme.identity) }
         return LoomCoreTextLayout(host: host, truncated: shaped.truncated,
-                                  selectionText: key.nativeFont == nil ? nil : attributed.text.copy() as? NSAttributedString)
+                                  selectionText: key.nativeFont == nil ? nil : attributed.text.copy() as? NSAttributedString,
+                                  paragraph: shaped.paragraph)
     }
 
     static func truncation(_ truncation: LoomTextTruncation) -> CTLineTruncationType {
@@ -262,7 +274,7 @@ public final class LoomCoreTextBackend: LoomTextBackend {
     }
 
     static func shape(_ text: NSAttributedString, maxWidth: CGFloat, alignment: LoomTextAlignment, lineLimit: Int?, truncation: CTLineTruncationType, mode: LoomTextLineMode = .standard,
-                      alignsToSystemBaseline: Bool = true, wrapsBeforeTruncating: Bool = false) -> Shaped? {
+                      alignsToSystemBaseline: Bool = true, wrapsBeforeTruncating: Bool = false, embedded: [NSRange] = [], pixelScale: CGFloat? = nil) -> Shaped? {
         guard text.length > 0, maxWidth.isFinite, maxWidth > 0,
               let font = text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont else { return nil }
 
@@ -272,19 +284,20 @@ public final class LoomCoreTextBackend: LoomTextBackend {
             options.lineLimit = lineLimit
             options.truncation = truncation
             options.penFlush = alignment == .center ? 0.5 : alignment == .trailing ? 1 : 0
-            let paragraph = TextSystem.AttributedParagraph(text).shape(width: maxWidth, options: options)
+            options.embeddedPixelScale = pixelScale
+            let paragraph = TextSystem.AttributedParagraph(LoomCoreTextBackend.Label(storage: text), embeddedRanges: embedded, undecoratedRanges: embedded).shape(width: maxWidth, options: options)
             guard !paragraph.lines.isEmpty else { return nil }
             return Shaped(lines: paragraph.lines.map(\.line), origins: paragraph.glyphOrigins(), size: paragraph.size,
-                          lineHeight: paragraph.lineHeight, truncated: paragraph.truncated)
+                          lineHeight: paragraph.lineHeight, truncated: paragraph.truncated, paragraph: paragraph)
         }
         guard let shaped = LoomTypesetter.lines(text, maxWidth: maxWidth, lineLimit: lineLimit, truncation: truncation, mode: mode, wrapsBeforeTruncating: wrapsBeforeTruncating, token: { site in
             switch site {
             case let .attributes(at):
                 return CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: text.attributes(at: at, effectiveRange: nil)))
-            case let .lastLine(start, typesetter):
-                let colorIndex = min(text.length - 1, start + max(1, CTTypesetterSuggestClusterBreak(typesetter, start, Double(maxWidth))) - 1)
+            case let .lastLine(start, breaker):
+                let colorIndex = min(text.length - 1, breaker.clusterEnd(at: start, width: maxWidth))
                 let color = text.attribute(.foregroundColor, at: colorIndex, effectiveRange: nil) ?? NSColor.black
-                return CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: [.font: font, .foregroundColor: color, TextBox.truncationTokenKey: true]))
+                return CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: [.font: font, .foregroundColor: color, LoomCoreTextBackend.truncationTokenKey: true]))
             }
         }) else { return nil }
         let lines = shaped.lines, lineHeight = shaped.lineHeight, spacing = shaped.spacing, width = shaped.width, truncated = shaped.truncated
@@ -347,12 +360,12 @@ extension TextSystem {
         var range = NSRange()
         var position = index
         while position >= 0 {
-            if let ink = text.attribute(TextBox.inkKey, at: position, effectiveRange: &range) as? Int { return ink }
+            if let ink = text.attribute(LoomCoreTextBackend.inkKey, at: position, effectiveRange: &range) as? Int { return ink }
             position = range.location - 1
         }
         position = index + 1
         while position < text.length {
-            if let ink = text.attribute(TextBox.inkKey, at: position, effectiveRange: &range) as? Int { return ink }
+            if let ink = text.attribute(LoomCoreTextBackend.inkKey, at: position, effectiveRange: &range) as? Int { return ink }
             position = NSMaxRange(range)
         }
         return 0
@@ -376,8 +389,8 @@ enum LoomSpanShaper {
         let emojis: [(range: NSRange, id: String)]
     }
 
-    static func supports(_ run: LoomRun, underline: Bool = false) -> Bool {
-        run.background == nil && run.image == nil && run.quote == nil && !run.spoiler && (underline || !run.underline) && !run.badge && !run.block
+    static func supports(_ run: LoomRun, native: Bool = false) -> Bool {
+        run.background == nil && run.image == nil && run.quote == nil && (native || !run.spoiler) && (native || !run.underline) && !run.badge && !run.block
     }
 
     static func attributed(_ rich: LoomRichText, font spec: FontSpec, color: ColorRef?, theme: LoomTheme, resolvesInk: Bool,
@@ -393,7 +406,7 @@ enum LoomSpanShaper {
         var links: [(range: NSRange, target: String)] = []
         var emojis: [(range: NSRange, id: String)] = []
         for run in rich.runs {
-            guard supports(run, underline: nativeFaces != nil) else { return nil }
+            guard supports(run, native: nativeFaces != nil) else { return nil }
             guard run.location >= 0, run.length > 0, run.length <= length - run.location else { continue }
             let range = run.range
             if let face = nativeFaces?.face(for: run) {
@@ -466,6 +479,8 @@ extension LoomCoreTextBackend {
         public init(input: NSAttributedString) {
             storage = NSAttributedString(attributedString: input)
         }
+
+        public static let empty = Label(storage: NSAttributedString())
 
         init?(spans: Value, theme: LoomTheme) {
             let rich = LoomSpans.parse(spans)
@@ -647,6 +662,10 @@ extension LoomCoreTextBackend.Label {
         field.attributedStringValue = storage
     }
 
+    public func applyPlaceholder(to field: NSTextField) {
+        if field.placeholderAttributedString != storage { field.placeholderAttributedString = storage }
+    }
+
     public var framesetter: CTFramesetter { CTFramesetterCreateWithAttributedString(storage) }
 
     public func draw(in rect: CGRect, options: NSString.DrawingOptions) {
@@ -790,11 +809,11 @@ extension LoomCoreTextBackend {
         mutating func apply(_ key: TextKey, font: NSFont) {
             if key.kern != 0 { fields[.kern] = key.kern }
             if key.strike, key.legacyStrike {
-                fields[LoomLegacyStrike.key] = LoomLegacyStrike.cap(font)
+                fields[LoomCoreTextBackend.legacyStrikeKey] = LoomLegacyStrike.cap(font)
             } else if key.strike {
                 fields[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
             }
-            if key.underline { fields[TextBox.underlineKey] = true }
+            if key.underline { fields[LoomCoreTextBackend.underlineKey] = true }
         }
 
         var font: NSFont? { fields[.font] as? NSFont }
@@ -810,12 +829,12 @@ extension LoomCoreTextBackend {
         mutating func setInk(_ index: Int, color: NSColor?) {
             fields.removeValue(forKey: .init(kCTForegroundColorFromContextAttributeName as String))
             fields[.foregroundColor] = color
-            fields[TextBox.inkKey] = index
+            fields[LoomCoreTextBackend.inkKey] = index
         }
 
         var truncationToken: CTLine {
             var token = fields
-            token[TextBox.truncationTokenKey] = true
+            token[LoomCoreTextBackend.truncationTokenKey] = true
             return CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: token))
         }
     }
@@ -838,20 +857,20 @@ extension LoomCoreTextBackend {
             let all = NSRange(location: 0, length: rich.length)
             rich.removeAttribute(NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String), range: all)
             rich.addAttribute(.foregroundColor, value: NSColor(cgColor: theme.color(k.ink, default: "text")) ?? NSColor.textColor, range: all)
-            rich.addAttribute(TextBox.inkKey, value: TextSystem.ink(k.ink, "text", &inks), range: all)
+            rich.addAttribute(LoomCoreTextBackend.inkKey, value: TextSystem.ink(k.ink, "text", &inks), range: all)
             let link = NSColor(cgColor: theme.color(k.linkInk ?? .token("link"), default: "accent")) ?? NSColor.linkColor
             if let boldInk = k.boldInk, let color = NSColor(cgColor: theme.color(boldInk, default: "text")) {
                 let index = TextSystem.ink(boldInk, "text", &inks)
                 for r in md.bold {
                     rich.addAttribute(.foregroundColor, value: color, range: r)
-                    rich.addAttribute(TextBox.inkKey, value: index, range: r)
+                    rich.addAttribute(LoomCoreTextBackend.inkKey, value: index, range: r)
                 }
             }
             if !md.links.isEmpty {
                 let index = TextSystem.ink(k.linkInk ?? .token("link"), "accent", &inks)
                 for l in md.links {
                     rich.addAttribute(.foregroundColor, value: link, range: l.range)
-                    rich.addAttribute(TextBox.inkKey, value: index, range: l.range)
+                    rich.addAttribute(LoomCoreTextBackend.inkKey, value: index, range: l.range)
                 }
             }
         }
@@ -869,7 +888,7 @@ extension LoomCoreTextBackend {
         if colored {
             out.removeAttribute(NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String), range: all)
             out.addAttribute(.foregroundColor, value: NSColor(cgColor: theme.color(k.ink, default: "text")) ?? NSColor.textColor, range: all)
-            out.addAttribute(TextBox.inkKey, value: TextSystem.ink(k.ink, "text", &inks), range: all)
+            out.addAttribute(LoomCoreTextBackend.inkKey, value: TextSystem.ink(k.ink, "text", &inks), range: all)
         }
         for run in rich.runs where NSMaxRange(run.range) <= out.length {
             var font = baseFont
@@ -896,23 +915,23 @@ extension LoomCoreTextBackend {
             if let kern = run.kern { out.addAttribute(.kern, value: CGFloat(kern), range: run.range) }
             if let name = run.image {
                 out.addAttribute(.foregroundColor, value: NSColor.clear, range: run.range)
-                out.removeAttribute(TextBox.inkKey, range: run.range)
+                out.removeAttribute(LoomCoreTextBackend.inkKey, range: run.range)
                 if let image = theme.images?(name) {
                     let placeholder = CTLineGetTypographicBounds(CTLineCreateWithAttributedString(out.attributedSubstring(from: run.range)), nil, nil, nil)
                     out.addAttribute(.kern, value: CGFloat(image.width) / theme.resolvedImageScale(fallback: scale) - CGFloat(placeholder), range: run.range)
                 }
             } else if run.emoji != nil {
                 out.addAttribute(.foregroundColor, value: NSColor.clear, range: run.range)
-                out.removeAttribute(TextBox.inkKey, range: run.range)
+                out.removeAttribute(LoomCoreTextBackend.inkKey, range: run.range)
             } else if let c = run.color {
                 out.addAttribute(.foregroundColor, value: NSColor(cgColor: theme.color(c, default: "text")) ?? NSColor.textColor, range: run.range)
-                out.addAttribute(TextBox.inkKey, value: TextSystem.ink(c, "text", &inks), range: run.range)
+                out.addAttribute(LoomCoreTextBackend.inkKey, value: TextSystem.ink(c, "text", &inks), range: run.range)
             } else if run.link != nil {
                 out.addAttribute(.foregroundColor, value: NSColor(cgColor: theme.color(k.linkInk ?? .token("link"), default: "accent")) ?? NSColor.linkColor, range: run.range)
-                out.addAttribute(TextBox.inkKey, value: TextSystem.ink(k.linkInk ?? .token("link"), "accent", &inks), range: run.range)
+                out.addAttribute(LoomCoreTextBackend.inkKey, value: TextSystem.ink(k.linkInk ?? .token("link"), "accent", &inks), range: run.range)
             }
             if run.strike { out.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: run.range) }
-            if run.underline { out.addAttribute(TextBox.underlineKey, value: true, range: run.range) }
+            if run.underline { out.addAttribute(LoomCoreTextBackend.underlineKey, value: true, range: run.range) }
             if let bg = run.background, !bg.isLiteral, (theme.colorOrNil(bg)?.alpha ?? 0) == 0 { hiddenBackground = true }
             if let bg = run.background, let color = theme.colorOrNil(bg), color.alpha > 0 {
                 let pad = run.backgroundPadding.map { CGFloat($0) } ?? (run.pill ? TextBox.pillPad : TextBox.codePad)
@@ -939,7 +958,7 @@ extension LoomCoreTextBackend.Label {
     }
 
     func collectInks(_ used: inout Set<Int>, limit: Int) {
-        storage.enumerateAttribute(TextBox.inkKey, in: NSRange(location: 0, length: length), options: .longestEffectiveRangeNotRequired) { value, _, _ in
+        storage.enumerateAttribute(LoomCoreTextBackend.inkKey, in: NSRange(location: 0, length: length), options: .longestEffectiveRangeNotRequired) { value, _, _ in
             if let index = value as? Int, index < limit { used.insert(index) }
         }
     }
@@ -949,7 +968,7 @@ extension LoomCoreTextBackend.Label {
     }
 
     func extractingStrikes(base: NSFont) -> (Self, [LoomLegacyStrike]) {
-        let (result, strikes) = LoomLegacyStrike.extract(storage, base: base)
+        let (result, strikes) = LoomLegacyStrike.extractStrikes(storage, base: base)
         return (Self(storage: result), strikes)
     }
 
@@ -965,6 +984,135 @@ extension LoomCoreTextBackend.Label {
 
 extension LoomCoreTextBackend.Label {
     public func paragraph(width: CGFloat, lineLimit: Int? = nil, truncationReserve: CGFloat = 0, topLeadingCutout: CGSize? = nil) -> TextSystem.AttributedParagraphShape {
-        TextSystem.shapeAttributedParagraph(storage, width: width, lineLimit: lineLimit, truncationReserve: truncationReserve, topLeadingCutout: topLeadingCutout)
+        TextSystem.shapeAttributedParagraph(self, width: width, lineLimit: lineLimit, truncationReserve: truncationReserve, topLeadingCutout: topLeadingCutout)
+    }
+
+    struct DecorationRun {
+        let font: NSFont?
+        let color: NSColor?
+        let strikethrough: Bool
+        let underline: Bool
+    }
+
+    func hidingGlyphs(in ranges: [NSRange]) -> Self {
+        guard !ranges.isEmpty else { return self }
+        let text = NSMutableAttributedString(attributedString: storage)
+        for range in ranges { text.addAttribute(.foregroundColor, value: NSColor.clear, range: range) }
+        return Self(storage: text)
+    }
+
+    func removingStrikethrough() -> Self {
+        let result = NSMutableAttributedString(attributedString: storage)
+        result.removeAttribute(.strikethroughStyle, range: NSRange(location: 0, length: result.length))
+        return Self(storage: result)
+    }
+
+    var decorationFlags: (strikethrough: Bool, underline: Bool) {
+        let strikethroughKey = NSAttributedString.Key.strikethroughStyle.rawValue as NSString
+        let underlineKey = NSAttributedString.Key.underlineStyle.rawValue as NSString
+        var strikethrough = false
+        var underline = false
+        let length = storage.length
+        var location = 0
+        while location < length, !(strikethrough && underline) {
+            var range = CFRange(location: 0, length: 0)
+            let attributes = CFAttributedStringGetAttributes(storage, location, &range) as NSDictionary
+            if !strikethrough, attributes[strikethroughKey] != nil { strikethrough = true }
+            if !underline, attributes[underlineKey] != nil { underline = true }
+            location = max(location + 1, range.location + range.length)
+        }
+        return (strikethrough, underline)
+    }
+
+    func foregroundColor(at location: Int, effectiveRange: inout NSRange) -> NSColor? {
+        storage.attribute(.foregroundColor, at: location, effectiveRange: &effectiveRange) as? NSColor
+    }
+
+    func forEachDecorationRun(in range: NSRange, _ body: (NSRange, DecorationRun) -> Void) {
+        storage.enumerateAttributes(in: range, options: []) { attributes, range, _ in
+            body(range, DecorationRun(font: attributes[.font] as? NSFont, color: attributes[.foregroundColor] as? NSColor,
+                                      strikethrough: attributes[.strikethroughStyle] != nil, underline: attributes[.underlineStyle] != nil))
+        }
+    }
+}
+
+extension LoomCoreTextBackend {
+    static func ellipsis(font: NSFont, color: NSColor, coreTextKey: Bool) -> CTLine {
+        let colorKey = coreTextKey ? NSAttributedString.Key(kCTForegroundColorAttributeName as String) : .foregroundColor
+        return CTLineCreateWithAttributedString(NSAttributedString(string: "…", attributes: [.font: font, colorKey: color]))
+    }
+}
+
+extension LoomCoreTextBackend {
+    static let inkKey = NSAttributedString.Key("LoomInk")
+    static let underlineKey = NSAttributedString.Key("LoomUnderline")
+    static let legacyStrikeKey = NSAttributedString.Key("LoomLegacyStrike")
+    static let truncationTokenKey = NSAttributedString.Key("LoomTruncationToken")
+
+    static func foreground(_ attributes: NSDictionary) -> Any? {
+        attributes[NSAttributedString.Key.foregroundColor.rawValue as NSString] ?? attributes[kCTForegroundColorAttributeName as NSString]
+    }
+}
+
+extension LoomLegacyStrike {
+    static func extractStrikes(_ string: NSAttributedString, base: NSFont) -> (NSAttributedString, [LoomLegacyStrike]) {
+        let all = NSRange(location: 0, length: string.length)
+        var found = false
+        string.enumerateAttributes(in: all, options: []) { attributes, _, stop in
+            if attributes[.strikethroughStyle] != nil || attributes[LoomCoreTextBackend.legacyStrikeKey] != nil {
+                found = true
+                stop.pointee = true
+            }
+        }
+        guard found else { return (string, []) }
+        let out = string.mutableCopy() as! NSMutableAttributedString
+        out.enumerateAttributes(in: all, options: []) { attributes, range, _ in
+            guard attributes[.strikethroughStyle] != nil || attributes[LoomCoreTextBackend.legacyStrikeKey] != nil else { return }
+            out.removeAttribute(.strikethroughStyle, range: range)
+            out.addAttribute(LoomCoreTextBackend.legacyStrikeKey, value: cap(attributes[.font] as? NSFont ?? base), range: range)
+        }
+        var strikes: [LoomLegacyStrike] = []
+        out.enumerateAttributes(in: all, options: []) { attributes, range, _ in
+            guard let cap = attributes[LoomCoreTextBackend.legacyStrikeKey] as? NSNumber else { return }
+            strikes.append(LoomLegacyStrike(range: range, cap: CGFloat(cap.doubleValue), ink: attributes[LoomCoreTextBackend.inkKey] as? Int, color: color(attributes[.foregroundColor])))
+        }
+        return (out, strikes)
+    }
+
+    private static func color(_ value: Any?) -> CGColor? {
+        guard let value else { return nil }
+        if let value = value as? NSColor { return value.cgColor }
+        if CFGetTypeID(value as CFTypeRef) == CGColor.typeID { return (value as! CGColor) }
+        return nil
+    }
+}
+
+extension TextBox {
+    func attributed(_ range: NSRange) -> NSAttributedString? {
+        guard range.location != NSNotFound, range.length > 0, NSMaxRange(range) <= string.length else { return nil }
+        let out = NSMutableAttributedString(string: string.substring(with: range))
+        let fontKey = kCTFontAttributeName as NSString
+        let strikeKey = NSAttributedString.Key.strikethroughStyle.rawValue as NSString
+        for line in lines {
+            for run in CTLineGetGlyphRuns(line) as? [CTRun] ?? [] {
+                let r = CTRunGetStringRange(run)
+                let lo = max(r.location, range.location), hi = min(r.location + r.length, NSMaxRange(range))
+                guard lo < hi else { continue }
+                let target = NSRange(location: lo - range.location, length: hi - lo)
+                let attributes = CTRunGetAttributes(run) as NSDictionary
+                if let font = attributes[fontKey], CFGetTypeID(font as CFTypeRef) == CTFontGetTypeID() {
+                    out.addAttribute(.font, value: font as! NSFont, range: target)
+                }
+                if let strike = attributes[strikeKey] { out.addAttribute(.strikethroughStyle, value: strike, range: target) }
+                if attributes[LoomCoreTextBackend.legacyStrikeKey.rawValue as NSString] != nil { out.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: target) }
+                if attributes[LoomCoreTextBackend.underlineKey.rawValue as NSString] != nil { out.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue, range: target) }
+            }
+        }
+        for link in links {
+            let lo = max(link.range.location, range.location), hi = min(NSMaxRange(link.range), NSMaxRange(range))
+            guard lo < hi else { continue }
+            out.addAttribute(.link, value: link.target, range: NSRange(location: lo - range.location, length: hi - lo))
+        }
+        return out
     }
 }

@@ -29,6 +29,31 @@ public extension LoomNativeControl {
     var clipsToScrollViewport: Bool { false }
 }
 
+public final class LoomHostedViewControl: LoomNativeControl {
+    public let view: NSView
+    public let followsAncestorOpacity: Bool
+    public let followsAncestorMotion: Bool
+    private let keepsSize: Bool
+    private let onValue: ((Double) -> Void)?
+
+    public init(_ view: NSView, followsAncestorOpacity: Bool = true, followsAncestorMotion: Bool = false, keepsSize: Bool = false,
+                onValue: ((Double) -> Void)? = nil) {
+        self.view = view
+        self.followsAncestorOpacity = followsAncestorOpacity
+        self.followsAncestorMotion = followsAncestorMotion
+        self.keepsSize = keepsSize
+        self.onValue = onValue
+    }
+
+    public func frame(for rect: CGRect) -> CGRect {
+        keepsSize ? CGRect(origin: rect.origin, size: view.frame.size) : rect
+    }
+
+    public func update(_ element: Element, theme: LoomTheme, animated: Bool) {
+        onValue?(element.style.value)
+    }
+}
+
 public protocol LoomNativePlaybackControl: LoomNativeControl {
     func setPlayable(_ playable: Bool)
     var playsInBackgroundWindow: Bool { get }

@@ -2,6 +2,7 @@
 import AppKit
 import Foundation
 @testable import LoomCore
+import LoomCompiler
 import LoomTools
 import XCTest
 
@@ -19,6 +20,21 @@ final class TextMeasureDocumentTests: XCTestCase {
         XCTAssertNil(cache["b"])
         XCTAssertEqual(cache["c"], [4])
         XCTAssertEqual(cache["d"], [5])
+    }
+
+    func testATrustedRuntimeWithoutLibrariesStillMeasuresText() throws {
+        let document = try LoomCompiler.compile("""
+        import text
+        state size = nil
+        on measure(value) { size = text.measure(value, 13) }
+        VStack {}
+        """)
+        let trusted = LoomRuntime(document: document, trust: .app)
+        XCTAssertTrue(trusted.handle("measure", [.string("Sample")]))
+        XCTAssertEqual(trusted.value(of: "size")?.asList?.first?.asDouble, LoomTextMeasure.measure("Sample", font: .int(13), maxWidth: nil, lineLimit: nil).first)
+        let untrusted = LoomRuntime(document: document)
+        untrusted.handle("measure", [.string("Sample")])
+        XCTAssertEqual(untrusted.value(of: "size"), .null)
     }
 
     func testTestBlocksMeasureTextWithTheSameShaping() throws {

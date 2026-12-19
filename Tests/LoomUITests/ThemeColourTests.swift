@@ -16,6 +16,21 @@ final class ThemeColourTests: XCTestCase {
         return doc.nodes.lazy.compactMap { $0.props.first { $0.key == key }?.value }.first
     }
 
+    func testAClearBorderIsTransparentAndAnUnnamedOneIsTheSeparator() throws {
+        let document = try LoomCompiler.compile("""
+        VStack {
+            Rect().border("clear", width: 1).id("clear")
+            Rect().border("accent", width: 1).id("accent")
+        }
+        """)
+        let runtime = LoomRuntime(document: document, trust: .app)
+        var colours: [String: ColorRef?] = [:]
+        runtime.root.forEachDescendant { if !$0.style.id.isEmpty { colours[$0.style.id] = $0.style.borderColor } }
+        XCTAssertEqual(colours["clear"], .some(.rgba(0)))
+        XCTAssertEqual(colours["accent"], .some(.token("accent")))
+        XCTAssertEqual(LoomTheme.light.color(.rgba(0), default: "separator").alpha, 0)
+    }
+
     func testColourStringsParse() {
         XCTAssertEqual(ColorRef(.string("accent")), .token("accent"))
         XCTAssertEqual(ColorRef(.string("#ff0000")), .rgba(0xff0000ff))

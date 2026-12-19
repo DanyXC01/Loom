@@ -2904,7 +2904,7 @@ public struct Style: Hashable {
         case .foreground: foreground = ColorRef(v)
         case .tint: tint = ColorRef(v)
         case .cornerRadius: cornerRadius = Style.finite(v) ?? 0
-        case .borderColor: borderColor = ColorRef(v)
+        case .borderColor: borderColor = ColorRef.operand(v)
         case .borderWidth: borderWidth = Style.finite(v) ?? 0
         case .opacity: opacity = Style.finite(v) ?? 1
         case .shadow: shadow = Style.finite(v) ?? 0
